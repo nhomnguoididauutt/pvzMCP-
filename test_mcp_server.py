@@ -1,35 +1,19 @@
-"""Smoke-test the PvZ MCP server through its stdio transport."""
-
+"""stdio smoke test, including raw JSON-RPC stdout and optional board step."""
 from __future__ import annotations
 
 import anyio
 import json
+import os
+import subprocess
 import sys
 from pathlib import Path
 
 from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
-
-ROOT = Path(__file__).resolve().parents[1]
+ROOT = Path(__file__).resolve().parent
 PYTHON = ROOT / ".venv" / "Scripts" / "python.exe"
 SERVER = ROOT / "pvz_mcp_server.py"
-
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
-
-
-def as_json(value: object) -> str:
-    if hasattr(value, "model_dump"):
-        value = value.model_dump(mode="json")
-    return json.dumps(value, ensure_ascii=False, indent=2, default=str)
-
-
-async def call(session: ClientSession, name: str, arguments: dict[str, object] | None = None) -> object:
-    result = await session.call_tool(name, arguments or {})
-    print(f"\n--- {name} ---")
-    print(as_json(result))
-    return result
 
 
 def structured(result: object) -> dict[str, object]:
@@ -37,51 +21,47 @@ def structured(result: object) -> dict[str, object]:
     return value if isinstance(value, dict) else {}
 
 
+def check_raw_stdout() -> None:
+    env = os.environ.copy()
+    env.update(PYTHONUTF8="1", PYTHONIOENCODING="utf-8")
+    requests = [
+        {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{},"clientInfo":{"name":"stdout-test","version":"1"}}},
+        {"jsonrpc":"2.0","method":"notifications/initialized"},
+        {"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}},
+    ]
+    raw = subprocess.run([str(PYTHON), str(SERVER)], input="\n".join(map(json.dumps, requests))+"\n", text=True, capture_output=True, cwd=ROOT, env=env, timeout=8)
+    lines = [line for line in raw.stdout.splitlines() if line.strip()]
+    messages = [json.loads(line) for line in lines]
+    assert messages and all(isinstance(x, dict) and x.get("jsonrpc") == "2.0" for x in messages), raw.stdout
+    print(f"RAW_STDOUT_JSONRPC_ONLY=true lines={len(lines)} stderr_bytes={len(raw.stderr.encode('utf-8'))}")
+
+
 async def main() -> None:
-    parameters = StdioServerParameters(command=str(PYTHON), args=[str(SERVER)], cwd=str(ROOT))
-    async with stdio_client(parameters) as (read, write):
+    check_raw_stdout()
+    params = StdioServerParameters(command=str(PYTHON), args=[str(SERVER)], cwd=str(ROOT), env={"PYTHONUTF8":"1","PYTHONIOENCODING":"utf-8"})
+    async with stdio_client(params) as (read, write):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            tools = await session.list_tools()
-            print("--- tools ---")
-            print(f"count={len(tools.tools)}")
-            print(", ".join(tool.name for tool in tools.tools))
-            await call(session, "health_check")
-            await call(session, "get_state")
-            if "--enter-board" in sys.argv:
-                entered = await call(session, "start_adventure")
-                await anyio.sleep(2)
-                state_after_menu = await session.call_tool("get_state", {})
-                dialog = structured(state_after_menu).get("dialog")
-                if isinstance(dialog, dict) and "continue" in dialog.get("buttons", []):
-                    await call(session, "dialog_select", {"name": "continue"})
-                    await anyio.sleep(2)
-            if "--transition-test" in sys.argv:
-                await call(session, "get_state")
-                return
-            # If this is an active board, exercise the requested harmless sequence.
-            state_result = await session.call_tool("get_state", {})
-            state = structured(state_result)
-            if state.get("has_board") is True:
-                if "--plant-test" in sys.argv:
-                    board = state.get("board") if isinstance(state.get("board"), dict) else {}
-                    if board.get("paused"):
-                        await call(session, "resume")
-                    cells_result = await call(session, "get_plantable_cells", {"packet_index": 1})
-                    cells = structured(cells_result).get("valid_cells", [])
-                    if isinstance(cells, list) and cells and isinstance(cells[0], list) and len(cells[0]) == 2:
-                        await call(session, "plant", {"packet_index": 1, "row": cells[0][0], "col": cells[0][1]})
-                    else:
-                        print("\nKhông có valid_cells cho Sunflower; bỏ qua plant.")
-                await call(session, "pause")
-                await call(session, "step", {"ticks": 30})
-                await call(session, "get_state")
-                await call(session, "collect_all_now")
-                if "--menu-409" in sys.argv:
-                    await call(session, "back")
-                    await call(session, "plant", {"packet_index": 1, "row": 1, "col": 0})
-            else:
-                print("\nKhông ở board; bỏ qua pause/step/plant/collect_all_now.")
+            tools = (await session.list_tools()).tools
+            names = [tool.name for tool in tools]
+            assert len(names) == len(set(names))
+            assert all(name.startswith("pvz_") for name in names)
+            for item in tools:
+                schema = json.dumps(item.inputSchema)
+                assert "anyOf" not in schema and "null" not in schema, (item.name, schema)
+            print(f"TOOL_COUNT={len(names)}")
+            print("TOOLS=" + ",".join(names))
+            print("SCHEMA_SIMPLE=true")
+            for name in ("pvz_health_check", "pvz_get_state"):
+                result = structured(await session.call_tool(name, {}))
+                print(name.upper() + "=" + json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+            if "--board" in sys.argv:
+                state = structured(await session.call_tool("pvz_get_state", {}))
+                if state.get("has_board") is True:
+                    result = structured(await session.call_tool("pvz_step", {"ticks":30,"with_state":True}))
+                    print("PVZ_STEP=" + json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+                else:
+                    print("PVZ_STEP_SKIPPED=no board")
 
 
 if __name__ == "__main__":

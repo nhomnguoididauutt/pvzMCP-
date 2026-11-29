@@ -21,7 +21,8 @@ from mcp.server.mcpserver import MCPServer
 API_BASE = "http://127.0.0.1:7878"
 REQUEST_TIMEOUT_SECONDS = 4.0
 STEP_CHUNK_TICKS = 120
-MAX_STEP_TICKS = 600
+MAX_STEP_TICKS = 240
+MAX_STATE_ITEMS = 40
 TRANSITION_POLL_SECONDS = 0.3
 TRANSITION_TIMEOUT_SECONDS = 10.0
 TRANSITION_ACTIONS = {
@@ -65,7 +66,7 @@ def _request(method: str, path: str, payload: dict[str, Any] | None = None) -> d
         headers["Content-Type"] = "application/json"
     request = Request(f"{API_BASE}{path}", data=data, headers=headers, method=method)
     try:
-        with urlopen(request, timeout=REQUEST_TIMEOUT_SECONDS) as response:
+        with urlopen(request, timeout=min(REQUEST_TIMEOUT_SECONDS, 2.0)) as response:
             result = _decode_json(response.read())
             result.setdefault("http_status", response.status)
             return result
@@ -85,27 +86,28 @@ def _request(method: str, path: str, payload: dict[str, Any] | None = None) -> d
 
 
 def _state_summary(state: dict[str, Any]) -> dict[str, Any]:
-    """Small state attached to action outputs; never invent missing fields."""
-    board = state.get("board") if isinstance(state.get("board"), dict) else None
-    summary: dict[str, Any] = {
-        "screen": state.get("screen"),
-        "has_board": state.get("has_board"),
-        "available_actions": state.get("available_actions", []),
-    }
-    if board is not None:
-        summary["board"] = {
-            key: board.get(key)
-            for key in ("tick", "sun", "result", "paused", "speed", "wave")
-            if key in board
-        }
-        for key in ("plants", "zombies", "pickups"):
-            value = board.get(key)
-            if isinstance(value, list):
-                summary["board"][f"{key}_count"] = len(value)
+    summary = {k: state[k] for k in ("screen", "has_board", "available_actions") if k in state}
+    board = state.get("board")
+    if isinstance(board, dict):
+        short = {k: board[k] for k in ("level", "tick", "sun", "result", "paused", "speed", "wave", "tutorial_state") if k in board}
+        for key in ("plants", "zombies"):
+            items = board.get(key)
+            if isinstance(items, list):
+                filtered = [x for x in items if key != "zombies" or not x.get("preview", False)]
+                short[key] = filtered[:MAX_STATE_ITEMS]
+                short[f"{key}_count"] = len(filtered)
+                if len(filtered) > MAX_STATE_ITEMS:
+                    short["truncated"] = True
+        pickups = board.get("pickups")
+        if isinstance(pickups, list):
+            short["pickup_count"] = len(pickups)
+        summary["board"] = short
     return summary
 
 
-def _state_after(result: dict[str, Any]) -> dict[str, Any]:
+def _state_after(result: dict[str, Any], with_state: bool = True) -> dict[str, Any]:
+    if not with_state:
+        return dict(result)
     state = _request("GET", "/state")
     result = dict(result)
     if state.get("ok", True) is False and "screen" not in state:
@@ -144,22 +146,23 @@ def _wait_for_transition(previous_screen: object) -> tuple[dict[str, Any], int, 
         time.sleep(TRANSITION_POLL_SECONDS)
 
 
-def _action(payload: dict[str, Any]) -> dict[str, Any]:
+def _action(payload: dict[str, Any], with_state: bool = True) -> dict[str, Any]:
     """Execute one API action and attach state, waiting after scene transitions."""
     before = _full_state()
     previous_screen = before.get("screen")
     result = _request("POST", "/action", payload)
     if not result.get("ok"):
-        result = _state_after(result)
+        result = _state_after(result, with_state)
         if payload.get("type") in TRANSITION_ACTIONS:
             result["waited_ms"] = 0
         return result
     if payload.get("type") not in TRANSITION_ACTIONS:
-        return _state_after(result)
+        return _state_after(result, with_state)
     state, waited_ms, transition_timeout = _wait_for_transition(previous_screen)
     result = dict(result)
     result["waited_ms"] = waited_ms
-    result["state"] = state if state.get("ok", True) is False and "screen" not in state else _state_summary(state)
+    if with_state:
+        result["state"] = state if state.get("ok", True) is False and "screen" not in state else _state_summary(state)
     if transition_timeout:
         result["transition_timeout"] = True
     return result
@@ -169,14 +172,10 @@ def _full_state() -> dict[str, Any]:
     return _request("GET", "/state")
 
 
-def _public_state(detail: str) -> dict[str, Any]:
+def _public_state() -> dict[str, Any]:
     state = _full_state()
     if state.get("ok", True) is False and "screen" not in state:
         return state
-    if detail == "full":
-        return state
-    if detail != "summary":
-        return {"ok": False, "http_status": 400, "error": "detail phải là 'summary' hoặc 'full'"}
     state = copy.deepcopy(state)
     board = state.get("board")
     if isinstance(board, dict):
@@ -189,26 +188,26 @@ def _public_state(detail: str) -> dict[str, Any]:
         zombies = board.get("zombies")
         if isinstance(zombies, list):
             board["zombies"] = [zombie for zombie in zombies if not isinstance(zombie, dict) or not zombie.get("preview")]
-    return state
+    return _state_summary(state)
 
 
-@server.tool(name="health_check", description="Kiểm tra xem Local API trong game còn chạy. Không thay đổi trạng thái game.")
+@server.tool(name="pvz_health_check", description="Kiểm tra Local API của game.")
 def health_check() -> dict[str, Any]:
     return _request("GET", "/health")
 
 
-@server.tool(name="get_state", description="Đọc state hiện tại. detail='summary' (mặc định) bỏ valid_cells và ẩn zombie preview; detail='full' giữ nguyên JSON API.")
-def get_state(detail: str = "summary") -> dict[str, Any]:
-    return _public_state(detail)
+@server.tool(name="pvz_get_state", description="Đọc màn, action khả dụng và tóm tắt board hiện tại.")
+def get_state() -> dict[str, Any]:
+    return _public_state()
 
 
-@server.tool(name="wait_seconds", description="Chờ từ 0 đến 15 giây rồi trả state hiện tại. Dùng sau transition_timeout=true trước khi gọi get_state lại.")
+@server.tool(name="pvz_wait_seconds", description="Chờ 0–15 giây rồi đọc state tóm tắt.")
 def wait_seconds(seconds: float) -> dict[str, Any]:
     if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not 0 <= seconds <= 15:
         return {"ok": False, "http_status": 400, "error": "seconds phải là số từ 0 đến 15"}
     started = time.monotonic()
     time.sleep(float(seconds))
-    state = _public_state("summary")
+    state = _public_state()
     return {
         "ok": state.get("ok", True),
         "http_status": state.get("http_status", 200),
@@ -217,7 +216,7 @@ def wait_seconds(seconds: float) -> dict[str, Any]:
     }
 
 
-@server.tool(name="get_plantable_cells", description="Trả valid_cells cho packet_index từ snapshot đầy đủ. Chỉ đọc; packet_index phải tồn tại trên board.")
+@server.tool(name="pvz_get_plantable_cells", description="Đọc ô trồng hợp lệ cho packet_index.")
 def get_plantable_cells(packet_index: int) -> dict[str, Any]:
     state = _full_state()
     if state.get("ok", True) is False and "screen" not in state:
@@ -234,28 +233,28 @@ def get_plantable_cells(packet_index: int) -> dict[str, Any]:
     return {"ok": False, "http_status": 409, "error": f"Không có packet_index {packet_index}", "state": _state_summary(state)}
 
 
-@server.tool(name="start_adventure", description="Chọn Adventure ở game selector. Tool tự chờ cutscene; nếu transition_timeout=true thì gọi wait_seconds rồi get_state. Chỉ hợp lệ khi menu selector hiển thị, rảnh và Adventure khả dụng.")
-def start_adventure() -> dict[str, Any]:
-    return _action({"type": "menu_select", "name": "adventure"})
+@server.tool(name="pvz_start_adventure", description="Chọn Adventure; tự chờ cutscene tối đa 10 giây. Nếu timeout, gọi pvz_wait_seconds rồi pvz_get_state.")
+def start_adventure(with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "menu_select", "name": "adventure"}, with_state)
 
 
-@server.tool(name="dialog_select", description="Chọn nút của dialog đang mở. name phải có trong dialog.buttons. Dialog nguy hiểm vẫn bị game khóa mặc định.")
-def dialog_select(name: str) -> dict[str, Any]:
-    return _action({"type": "dialog_select", "name": name})
+@server.tool(name="pvz_dialog_select", description="Chọn nút hiện có trong dialog an toàn.")
+def dialog_select(name: str, with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "dialog_select", "name": name}, with_state)
 
 
-@server.tool(name="plant", description="Trồng packet_index tại row, col (chỉ số 0-based). Cần board, thẻ ready, đủ sun và ô nằm trong valid_cells.")
-def plant(packet_index: int, row: int, col: int) -> dict[str, Any]:
-    return _action({"type": "plant", "packet_index": packet_index, "row": row, "col": col})
+@server.tool(name="pvz_plant", description="Trồng packet_index tại hàng/cột 0-based hợp lệ, đủ sun và thẻ sẵn sàng.")
+def plant(packet_index: int, row: int, col: int, with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "plant", "packet_index": packet_index, "row": row, "col": col}, with_state)
 
 
-@server.tool(name="collect", description="Thu một pickup theo id ổn định từ state. Chỉ hợp lệ khi pickup còn thu được trên board đang chạy.")
-def collect(id: int) -> dict[str, Any]:
-    return _action({"type": "collect", "id": id})
+@server.tool(name="pvz_collect", description="Thu pickup còn tồn tại theo id.")
+def collect(id: int, with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "collect", "id": id}, with_state)
 
 
-@server.tool(name="collect_all_now", description="Thu tất cả pickup hiện thu được. Nếu board đang pause, server resume tạm, collect_all, rồi pause lại; không dùng tọa độ.")
-def collect_all_now() -> dict[str, Any]:
+@server.tool(name="pvz_collect_all_now", description="Thu pickup hiện thu được; nếu đang pause sẽ resume tạm rồi pause lại.")
+def collect_all_now(with_state: bool = True) -> dict[str, Any]:
     before = _full_state()
     if before.get("ok", True) is False and "screen" not in before:
         return before
@@ -274,24 +273,27 @@ def collect_all_now() -> dict[str, Any]:
         actions.append(paused)
     result = dict(collected)
     result["was_paused"] = was_paused
-    result["actions"] = actions
+    if with_state:
+        result["state"] = _state_summary(_full_state())
     return result
 
 
-@server.tool(name="pause", description="Tạm dừng board hiện tại. Chỉ hợp lệ khi game đang ở board.")
-def pause() -> dict[str, Any]:
-    return _action({"type": "pause"})
+@server.tool(name="pvz_pause", description="Tạm dừng board.")
+def pause(with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "pause"}, with_state)
 
 
-@server.tool(name="resume", description="Tiếp tục board đang pause. Chỉ hợp lệ khi game đang ở board đã pause.")
-def resume() -> dict[str, Any]:
-    return _action({"type": "resume"})
+@server.tool(name="pvz_resume", description="Tiếp tục board đang pause.")
+def resume(with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "resume"}, with_state)
 
 
-@server.tool(name="step", description="Chạy đúng số tick rồi pause. Tự pause nếu cần, chia tối đa 120 tick/API; ticks trong 1..600. Sau lệnh board sẽ pause.")
-def step(ticks: int) -> dict[str, Any]:
-    if not isinstance(ticks, int) or isinstance(ticks, bool) or not 1 <= ticks <= MAX_STEP_TICKS:
-        return {"ok": False, "http_status": 400, "error": f"ticks phải là số nguyên từ 1 đến {MAX_STEP_TICKS}"}
+@server.tool(name="pvz_step", description="Chạy tối đa 240 tick rồi pause; tự pause nếu cần. Nếu ticks lớn hơn 240, cắt còn 240 và báo truncated=true.")
+def step(ticks: int, with_state: bool = True) -> dict[str, Any]:
+    if not isinstance(ticks, int) or isinstance(ticks, bool) or ticks < 1:
+        return {"ok": False, "http_status": 400, "error": "ticks phải là số nguyên dương"}
+    requested_ticks = ticks
+    ticks = min(ticks, MAX_STEP_TICKS)
     before = _full_state()
     if before.get("ok", True) is False and "screen" not in before:
         return before
@@ -312,52 +314,57 @@ def step(ticks: int) -> dict[str, Any]:
         if not response.get("ok"):
             return {"ok": False, "http_status": response.get("http_status", 0), "error": response.get("error", "Step thất bại"), "requested_ticks": ticks, "completed_ticks": ticks - remaining, "actions": actions, "state": response.get("state")}
         remaining -= chunk
-    return {"ok": True, "http_status": 200, "action": "step", "requested_ticks": ticks, "chunks": [min(STEP_CHUNK_TICKS, ticks - index * STEP_CHUNK_TICKS) for index in range((ticks + STEP_CHUNK_TICKS - 1) // STEP_CHUNK_TICKS)], "tick": actions[-1].get("tick"), "paused": actions[-1].get("paused"), "actions": actions, "state": actions[-1].get("state")}
+    result = {"ok": True, "http_status": 200, "action": "step", "requested_ticks": requested_ticks, "ticks_run": ticks, "tick": actions[-1].get("tick"), "paused": actions[-1].get("paused")}
+    if requested_ticks > ticks:
+        result["truncated"] = True
+    if with_state:
+        result["state"] = _state_summary(_full_state())
+    return result
 
 
-@server.tool(name="set_speed", description="Đặt tốc độ update của board, ví dụ 1, 2 hoặc 5. Chỉ hợp lệ khi board chấp nhận action.")
-def set_speed(speed: float) -> dict[str, Any]:
-    return _action({"type": "set_speed", "speed": speed})
+@server.tool(name="pvz_set_speed", description="Đặt tốc độ board, ví dụ 1, 2 hoặc 5.")
+def set_speed(speed: float, with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "set_speed", "speed": speed}, with_state)
 
 
-@server.tool(name="choose_seed", description="Chọn thẻ trước màn ở seed chooser. type_name phải là tên seed API, ví dụ peashooter.")
-def choose_seed(type_name: str) -> dict[str, Any]:
-    return _action({"type": "choose_seed", "type_name": type_name})
+@server.tool(name="pvz_choose_seed", description="Chọn seed theo type_name ở seed chooser.")
+def choose_seed(type_name: str, with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "choose_seed", "type_name": type_name}, with_state)
 
 
-@server.tool(name="unchoose_seed", description="Bỏ thẻ đã chọn ở seed chooser. type_name phải nằm trong selected.")
-def unchoose_seed(type_name: str) -> dict[str, Any]:
-    return _action({"type": "unchoose_seed", "type_name": type_name})
+@server.tool(name="pvz_unchoose_seed", description="Bỏ seed đã chọn theo type_name.")
+def unchoose_seed(type_name: str, with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "unchoose_seed", "type_name": type_name}, with_state)
 
 
-@server.tool(name="start_level", description="Nhấn Let's Rock ở seed chooser. Chỉ hợp lệ khi selection đã ổn định và đủ điều kiện của màn.")
-def start_level() -> dict[str, Any]:
-    return _action({"type": "start_level"})
+@server.tool(name="pvz_start_level", description="Bắt đầu màn từ seed chooser; tự chờ chuyển cảnh.")
+def start_level(with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "start_level"}, with_state)
 
 
-@server.tool(name="continue_after_level", description="Tiếp tục qua award/màn phần thưởng sau khi thắng. Chỉ gọi khi action đang khả dụng.")
-def continue_after_level() -> dict[str, Any]:
-    return _action({"type": "continue_after_level"})
+@server.tool(name="pvz_continue_after_level", description="Đi tiếp từ award; tự chờ chuyển cảnh.")
+def continue_after_level(with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "continue_after_level"}, with_state)
 
 
-@server.tool(name="next_level", description="Đi sang màn kế từ award khi game cho phép. Chỉ gọi khi available_actions có next_level.")
-def next_level() -> dict[str, Any]:
-    return _action({"type": "next_level"})
+@server.tool(name="pvz_next_level", description="Sang màn kế từ award; tự chờ chuyển cảnh.")
+def next_level(with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "next_level"}, with_state)
 
 
-@server.tool(name="retry_level", description="Chơi lại sau thua. Cảnh báo: tạo attempt mới và có thể thay save giữa màn; chỉ dùng khi game cho phép, không tự xác nhận dialog nguy hiểm.")
-def retry_level() -> dict[str, Any]:
-    return _action({"type": "retry_level"})
+@server.tool(name="pvz_retry_level", description="Retry sau thua; có thể thay save/attempt. Tự chờ chuyển cảnh.")
+def retry_level(with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "retry_level"}, with_state)
 
 
-@server.tool(name="back", description="Thoát màn/hộp thoại con về màn trước. Cảnh báo: gọi back giữa board sẽ lưu rồi rời màn, có thể ảnh hưởng tiến trình.")
-def back() -> dict[str, Any]:
-    return _action({"type": "back"})
+@server.tool(name="pvz_back", description="Quay về màn trước; back trong board lưu rồi rời màn. Tự chờ chuyển cảnh.")
+def back(with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "back"}, with_state)
 
 
-@server.tool(name="shovel", description="Xúc cây tại row, col (0-based). Chỉ hợp lệ khi ô có cây; không dùng chuột hay tọa độ pixel.")
-def shovel(row: int, col: int) -> dict[str, Any]:
-    return _action({"type": "shovel", "row": row, "col": col})
+@server.tool(name="pvz_shovel", description="Xúc cây tại row, col 0-based.")
+def shovel(row: int, col: int, with_state: bool = True) -> dict[str, Any]:
+    return _action({"type": "shovel", "row": row, "col": col}, with_state)
 
 
 def main() -> None:

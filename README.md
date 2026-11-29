@@ -1,140 +1,73 @@
 # PvZ Portable MCP
 
-Python MCP server (stdio) để AI điều khiển **PvZ Portable Local API** qua
-`http://127.0.0.1:7878`. Repository này chỉ chứa lớp tích hợp MCP: không chứa
-mã nguồn game, asset, file save hay profile.
+MCP server qua stdio, bọc Local API chỉ bind `127.0.0.1:7878`. Server không đọc bộ nhớ game, không giả lập input và không sửa save/profile.
 
-## An toàn và giới hạn
-
-- Server chỉ gửi `GET /health`, `GET /state` và `POST /action` đến loopback.
-- Không đọc/ghi bộ nhớ game, không dùng chuột, phím, tọa độ pixel hoặc sửa save.
-- Các giới hạn an toàn của Local API vẫn giữ nguyên, gồm dialog nguy hiểm bị khóa
-  nếu game không được chạy với cờ riêng.
-- `retry_level` có thể tạo attempt mới/thay save giữa màn; `back` trong board có
-  thể lưu và rời màn. Chỉ dùng hai tool này khi thật sự cần.
-
-## Yêu cầu
-
-- Python 3.10+ trên Windows.
-- PvZ Portable đã build có Local API và đang bind `127.0.0.1:7878`.
-- MCP Python SDK 2.3.0 (được ghim trong `requirements.txt`).
-
-## Cài đặt
+## Cài đặt và chạy
 
 ```powershell
-git clone https://github.com/nhomnguoididauutt/pvzMCP-.git
-cd pvzMCP-
 py -3 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install -r requirements.txt
 ```
 
-Khởi động game trước, ví dụ:
+Cần `mcp==2.3.0`. Khởi động game trước host rồi xác nhận `/health` trả `{"ok":true}`.
 
-```powershell
-D:\game\PvZ-Portable\build\pvz-portable.exe -skip_title
-```
+## Tool
 
-Sau đó kiểm tra `http://127.0.0.1:7878/health` trả `{"ok":true}` trước khi mở
-host AI.
+Tất cả 21 tool có tên duy nhất bắt đầu bằng `pvz_`:
 
-## Cấu hình Codex
+`pvz_health_check`, `pvz_get_state`, `pvz_wait_seconds`, `pvz_get_plantable_cells`, `pvz_start_adventure`, `pvz_dialog_select`, `pvz_plant`, `pvz_collect`, `pvz_collect_all_now`, `pvz_pause`, `pvz_resume`, `pvz_step`, `pvz_set_speed`, `pvz_choose_seed`, `pvz_unchoose_seed`, `pvz_start_level`, `pvz_continue_after_level`, `pvz_next_level`, `pvz_retry_level`, `pvz_back`, `pvz_shovel`.
 
-Thêm block sau vào `C:\Users\<user>\.codex\config.toml`, rồi restart Codex:
+Action tools nhận `with_state=true` mặc định; đặt `false` để chỉ trả kết quả action. State tóm tắt chỉ giữ screen, available actions và dữ liệu board cần thiết. Plants/zombies giới hạn 40 phần tử; khi vượt giới hạn có `truncated:true` và tổng count. Zombie preview bị ẩn. `pvz_get_plantable_cells(packet_index)` đọc valid cells riêng.
+
+`pvz_step(ticks)` tự pause khi cần, chia request thành lô tối đa 120 tick, và chạy tối đa 240 tick mỗi lần gọi. Nếu yêu cầu nhiều hơn, chỉ chạy 240 và báo `truncated:true`, `requested_ticks`, `ticks_run`. `pvz_wait_seconds(seconds)` nhận 0–15 giây. Chờ transition tối đa 10 giây; HTTP request timeout 2 giây để giữ phản hồi dưới 25 giây.
+
+`pvz_collect_all_now` resume tạm → collect_all → pause lại nếu board ban đầu paused. `pvz_retry_level` có thể thay attempt/save giữa màn; `pvz_back` từ board có thể lưu rồi rời màn.
+
+## Codex
 
 ```toml
 [mcp_servers.pvz]
 command = 'D:\game\pvzMCP-\.venv\Scripts\python.exe'
 args = ['D:\game\pvzMCP-\pvz_mcp_server.py']
-startup_timeout_sec = 30
+startup_timeout_sec = 60
 ```
 
-Xác nhận bằng `codex mcp list`. Khi server hiển thị `enabled`, mở một chat mới và
-gọi `health_check` trước.
+Restart Codex rồi kiểm tra `codex mcp list`.
 
-### JSON cho Claude Desktop hoặc host khác
+## Chi Chi: `mcp_servers.json`
 
 ```json
 {
-  "mcpServers": {
+  "mcp_servers": {
     "pvz": {
       "command": "D:\\game\\pvzMCP-\\.venv\\Scripts\\python.exe",
-      "args": ["D:\\game\\pvzMCP-\\pvz_mcp_server.py"]
+      "args": ["D:\\game\\pvzMCP-\\pvz_mcp_server.py"],
+      "cwd": "D:\\game\\pvzMCP-",
+      "env": {
+        "PYTHONUTF8": "1",
+        "PYTHONIOENCODING": "utf-8"
+      },
+      "timeout": 60
     }
   }
 }
 ```
 
-## Tool
-
-Server xuất 21 tool:
-
-| Nhóm | Tool |
-| --- | --- |
-| Quan sát | `health_check`, `get_state`, `wait_seconds`, `get_plantable_cells` |
-| Menu/dialog | `start_adventure`, `dialog_select`, `back` |
-| Board | `plant`, `collect`, `collect_all_now`, `shovel` |
-| Thời gian | `pause`, `resume`, `step`, `set_speed` |
-| Chọn seed | `choose_seed`, `unchoose_seed`, `start_level` |
-| Sau màn | `continue_after_level`, `next_level`, `retry_level` |
-
-`get_state()` mặc định trả state gọn: thay `valid_cells` bằng
-`valid_cell_count` và ẩn zombie `preview:true`. Gọi `get_state(detail="full")`
-khi cần raw state; gọi `get_plantable_cells(packet_index)` để lấy các ô hợp lệ.
-
-Mọi tool action trả `ok`, `http_status`, lỗi dễ đọc khi Local API trả 400/409/503,
-và state tóm tắt ngay sau action. Lỗi HTTP không trở thành MCP exception.
-
-## Transition và chờ cutscene
-
-Các tool `start_adventure`, `dialog_select`, `start_level`,
-`continue_after_level`, `next_level`, `retry_level`, và `back` tự poll
-`GET /state` mỗi 300 ms, tối đa 10 giây. Tool chờ cho tới khi screen đổi,
-dialog hiện ra, hoặc state có `available_actions` và menu không còn
-`starting_game/loading`.
-
-Response có:
-
-```json
-{
-  "ok": true,
-  "waited_ms": 2400,
-  "state": {"screen": "board", "available_actions": ["plant", "pause"]}
-}
-```
-
-Nếu transition chưa ổn định sau 10 giây, response thêm
-`"transition_timeout": true`; khi đó gọi `wait_seconds(seconds)` (0–15), rồi
-`get_state`. Nếu action bị từ chối ngay, transition tool vẫn trả
-`"waited_ms": 0`.
-
-`step(ticks)` tự pause khi cần, chia request thành tối đa 120 tick/API, giới hạn
-1–600 tick, và để board paused khi hoàn tất. `collect_all_now` tự resume →
-collect_all → pause lại nếu board ban đầu đang pause.
-
-## Test server qua stdio
+## Test stdio
 
 ```powershell
 .\.venv\Scripts\python.exe test_mcp_server.py
 ```
 
-Lệnh test khởi động server qua stdio, list tool, rồi gọi `health_check` và
-`get_state`. Thêm `--enter-board` để gọi `start_adventure`. Dùng
-`--transition-test` để chỉ kiểm tra transition; không gọi back/retry tự động.
+Test bắt stdout thô và parse từng dòng JSON-RPC, xác nhận tên tool unique/có prefix, kiểm tra schema không có `anyOf`/`null`, rồi gọi `pvz_health_check` và `pvz_get_state`. Khi game đang ở board, thêm `--board` để thử `pvz_step(30)`. Test script in kết quả ở tiến trình cha; server chỉ dùng stdout cho JSON-RPC.
 
-## Khắc phục sự cố
+## Prompt mẫu `play_level`
 
-1. `http_status: 0`: game chưa chạy, Local API chưa listen, hoặc loopback bị
-   process khác giữ/kẹt. Gọi `health_check` trước khi gửi action.
-2. Host không thấy tool: kiểm tra `codex mcp list`, xác nhận Python/đường dẫn
-   tuyệt đối còn tồn tại, sau đó restart host hoặc mở chat mới.
-3. `409`: đọc `error` và `available_actions`; đây là trạng thái game không hợp
-   lệ, không nên gửi lại cùng action mù quáng.
-4. `transition_timeout`: gọi `wait_seconds(2)` rồi `get_state`; không dùng
-   `back` hoặc `retry_level` chỉ để thoát transition.
+Gọi `pvz_get_state`, chỉ hành động theo `available_actions`; dùng `pvz_pause`, `pvz_step(10..30)`, `pvz_collect_all_now`, `pvz_get_plantable_cells`, `pvz_plant`. Đọc lại state sau mỗi vòng. Nếu transition trả `transition_timeout:true`, gọi `pvz_wait_seconds(2)` rồi `pvz_get_state`.
 
-## Ghi chú về tick
+## Sự cố thường gặp
 
-`tick` trong response Local API là lúc game thread hoàn tất action. Game có thể
-chạy thêm frame trước lần đọc state kế tiếp, nên `response.tick` và
-`state.board.tick` đôi lúc lệch. MCP giữ nguyên cả hai giá trị thay vì che giấu
-sự khác biệt này.
+- `http_status:0`: game chưa chạy, API chưa listen hoặc kết nối local bị kẹt.
+- Tool không hiện: kiểm tra đường dẫn Python/server rồi restart host.
+- HTTP 409: đọc `error` và `available_actions`, sau đó chọn action hợp lệ.
+- Tick response và tick state có thể lệch một frame theo Local API.
